@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.android.preloadinstaller"
+    android:sharedUserId="android.uid.system">
+
+    <!-- 监听开机广播 -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- 静默安装权限（platform签名+privileged） -->
+    <uses-permission android:name="android.permission.INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.DELETE_PACKAGES" />
+    <!-- 查询已安装包 -->
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- WakeLock 防止 CPU 休眠 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- WiFi 自动连接 -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
+    <!-- 通知 -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 环境部署完成后重启 -->
+    <uses-permission android:name="android.permission.REBOOT" />
+
+    <application
+        android:label="Preload Helper"
+        android:icon="@drawable/ic_swap_horiz"
+        android:directBootAware="true">
+
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true"
+            android:directBootAware="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="com.android.preloadinstaller.INSTALL_RESULT" />
+            </intent-filter>
+        </receiver>
+
+        <provider
+            android:name=".PreloaderCommandProvider"
+            android:authorities="com.android.preloadinstaller.shell"
+            android:exported="true"
+            android:directBootAware="true" />
+
+    </application>
+
+</manifest>

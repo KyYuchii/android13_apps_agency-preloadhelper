@@ -1,0 +1,27 @@
+android_app {
+    name: "PreloadHelper",
+    srcs: ["src/**/*.java"],
+    sdk_version: "system_current",
+    certificate: "platform",
+    privileged: true,
+    product_specific: true,
+    optimize: {
+        enabled: false,
+    },
+}
+
+prebuilt_etc {
+    name: "privapp-permissions-preloadinstaller",
+    src: "etc/permissions/privapp-permissions-preloadinstaller.xml",
+    sub_dir: "permissions",
+    product_specific: true,
+    filename_from_src: true,
+}
+
+prebuilt_etc {
+    name: "wifi_config",
+    src: "wifi_config.xml",
+    sub_dir: "preloads",
+    product_specific: true,
+    filename_from_src: true,
+}
