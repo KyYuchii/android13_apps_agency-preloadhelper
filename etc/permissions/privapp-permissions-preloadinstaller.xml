@@ -8,5 +8,6 @@
         <permission name="android.permission.ACCESS_FINE_LOCATION" />
         <permission name="android.permission.NEARBY_WIFI_DEVICES" />
         <permission name="android.permission.REBOOT" />
+        <permission name="android.permission.WRITE_SECURE_SETTINGS" />
     </privapp-permissions>
 </permissions>
