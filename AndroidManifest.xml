@@ -23,6 +23,11 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 环境部署完成后重启 -->
     <uses-permission android:name="android.permission.REBOOT" />
+    
+    <!-- Gservices / Settings 权限 -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <uses-permission android:name="com.google.android.providers.gsf.permission.READ_GSERVICES" />
+    <uses-permission android:name="com.google.android.providers.gsf.permission.WRITE_GSERVICES" />
 
     <application
         android:label="Preload Helper"

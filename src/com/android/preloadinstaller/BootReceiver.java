@@ -147,6 +147,9 @@ public class BootReceiver extends BroadcastReceiver {
             new Thread(() -> {
                 PowerManager.WakeLock wl = acquireWakeLock(ctx, "PI:wifi");
                 try {
+                    // 开启 Google NLP (Gservices & Settings)
+                    enableGoogleNlp(ctx);
+
                     notifyWifi(ctx, "WiFi 硬件正在初始化。", 0, 1, true, true);
                     Thread.sleep(5000);
                     runWifiStateMachine(ctx);
@@ -270,6 +273,30 @@ public class BootReceiver extends BroadcastReceiver {
         ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().putBoolean(KEY_ENV_DONE, true).apply();
         Log.i(TAG, "[Env] Marked done.");
+    }
+
+    private void enableGoogleNlp(Context ctx) {
+        Log.i(TAG, "[NLP] Attempting to enable Google NLP via Gservices & Settings...");
+        try {
+            android.content.ContentValues cv = new android.content.ContentValues();
+            cv.put("name", "network_location_opt_in");
+            cv.put("value", "1");
+            int rows = ctx.getContentResolver().update(
+                    android.net.Uri.parse("content://com.google.android.gsf.gservices"),
+                    cv, null, null);
+            Log.i(TAG, "[NLP] Updated gservices rows: " + rows);
+            
+            android.provider.Settings.Secure.putInt(ctx.getContentResolver(), "network_location_opt_in", 1);
+            android.provider.Settings.Global.putInt(ctx.getContentResolver(), "network_location_opt_in", 1);
+            Log.i(TAG, "[NLP] Settings updated.");
+            
+            Intent intent = new Intent("com.google.gservices.intent.action.GSERVICES_CHANGED");
+            ctx.sendBroadcast(intent);
+            Log.i(TAG, "[NLP] Broadcast GSERVICES_CHANGED sent.");
+            
+        } catch (Exception e) {
+            Log.e(TAG, "[NLP] Error updating gservices", e);
+        }
     }
 
     /** 反射调用 SystemProperties.set（system_current SDK 不暴露 set 方法） */
