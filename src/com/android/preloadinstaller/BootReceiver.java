@@ -286,8 +286,7 @@ public class BootReceiver extends BroadcastReceiver {
         Log.i(TAG, "[NLP] Attempting to enable Google NLP via Gservices & Settings...");
         try {
             android.content.ContentValues cv = new android.content.ContentValues();
-            cv.put("name", "network_location_opt_in");
-            cv.put("value", "1");
+            cv.put("network_location_opt_in", "1"); // Gservices expects the key-value pair directly!
             int rows = ctx.getContentResolver().update(
                     android.net.Uri.parse("content://com.google.android.gsf.gservices"),
                     cv, null, null);
