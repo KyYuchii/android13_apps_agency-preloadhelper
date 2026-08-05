@@ -151,10 +151,10 @@ public class BootReceiver extends BroadcastReceiver {
                 PowerManager.WakeLock wl = acquireWakeLock(ctx, "PI:wifi");
                 try {
                     // 开启 Google NLP (仅首次开机后执行一次，尊重用户后续的选择)
-                    SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-                    if (!prefs.getBoolean(KEY_NLP_DONE, false)) {
+                    SharedPreferences nlpPrefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+                    if (!nlpPrefs.getBoolean(KEY_NLP_DONE, false)) {
                         enableGoogleNlp(ctx);
-                        prefs.edit().putBoolean(KEY_NLP_DONE, true).apply();
+                        nlpPrefs.edit().putBoolean(KEY_NLP_DONE, true).apply();
                     }
 
                     notifyWifi(ctx, "WiFi 硬件正在初始化。", 0, 1, true, true);
