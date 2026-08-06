@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<config>
+    <!-- 单个 SSID 连接超时时间 (秒) -->
+    <timeout>7</timeout>
+    <!-- 所有 SSID 列表的轮询重试总圈数 -->
+    <rounds>3</rounds>
+
+    <!-- 配置需要自动连接的 WiFi 网络，可配置多个，将按顺序尝试 -->
+    <network ssid="YOUR_WIFI_NAME_1" psk="YOUR_WIFI_PASSWORD_1" />
+    <network ssid="YOUR_WIFI_NAME_2" psk="YOUR_WIFI_PASSWORD_2" />
+</config>
