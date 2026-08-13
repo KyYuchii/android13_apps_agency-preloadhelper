@@ -7,9 +7,14 @@ import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.wifi.SupplicantState;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.net.wifi.WifiNetworkSuggestion;
@@ -26,12 +31,15 @@ import org.xmlpull.v1.XmlPullParser;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -56,6 +64,14 @@ public class BootReceiver extends BroadcastReceiver {
     private static final String WIFI_CONFIG_PATH = "/product/etc/preloads/wifi_config.xml";
     private static final int WIFI_CONNECT_TIMEOUT_DEFAULT_S = 7;
     private static final int WIFI_MAX_ROUNDS_DEFAULT = 3;
+    private static final long CONFIG_CACHE_TTL_MS = 30_000L;
+    // 关联成功但 DHCP 尚未完成时的额外等待窗口（秒），避免拿到 IP 前就被切换断开
+    private static final int WIFI_DHCP_GRACE_S = 15;
+
+    // ---- 网络源监测（非 WiFi/蜂窝的互联网接入）----
+    private static final long NETMON_POLL_INTERVAL_MS = 1000L;
+    private static volatile boolean sExternalNetDetected;
+    private static volatile boolean sNetMonStopRequested;
 
     // ---- 环境部署 ----
     private static final String KEY_ENV_DONE = "env_done";
@@ -71,11 +87,45 @@ public class BootReceiver extends BroadcastReceiver {
     private static CountDownLatch sResultLatch;
     private static boolean sInstallSuccess;
 
+    // wifi_config.xml 解析缓存（避免每次 STATE_CHANGE 广播重复读盘）
+    private static final Object CONFIG_LOCK = new Object();
+    private static volatile long sConfigParsedAt;
+    private static volatile List<String[]> sCachedConfig = new ArrayList<>();
+    private static volatile int sCachedTimeout = WIFI_CONNECT_TIMEOUT_DEFAULT_S;
+    private static volatile int sCachedRounds = WIFI_MAX_ROUNDS_DEFAULT;
+
+    // 动态注册的 STATE_CHANGE receiver（进程存活期间接收手动连接的 WiFi 广播）
+    private static BroadcastReceiver sWifiStateReceiver;
+
     // ==================== onReceive ====================
 
     @Override
     public void onReceive(Context context, Intent intent) {
         String action = intent.getAction();
+
+        if (WifiManager.NETWORK_STATE_CHANGED_ACTION.equals(action)) {
+            android.net.NetworkInfo netInfo = intent.getParcelableExtra(WifiManager.EXTRA_NETWORK_INFO);
+            if (netInfo != null && netInfo.isConnected()) {
+                WifiManager wm = context.getApplicationContext().getSystemService(WifiManager.class);
+                if (wm != null) {
+                    WifiInfo wifiInfo = wm.getConnectionInfo();
+                    if (wifiInfo != null && wifiInfo.getNetworkId() != -1
+                            && wifiInfo.getSupplicantState() == SupplicantState.COMPLETED) {
+                        String curSsid = wifiInfo.getSSID();
+                        if (curSsid != null) {
+                            curSsid = curSsid.replace("\"", "");
+                            if (isExpectedSsid(context.getApplicationContext(), curSsid)) {
+                                Log.i(TAG, "[WiFi] STATE_CHANGE connected to expected: " + curSsid);
+                            } else {
+                                Log.i(TAG, "[WiFi] STATE_CHANGE caught external Wi-Fi: " + curSsid);
+                                rememberManualWifi(context.getApplicationContext(), curSsid);
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
 
         // PackageInstaller 异步回调
         if (ACTION_INSTALL_RESULT.equals(action)) {
@@ -98,10 +148,17 @@ public class BootReceiver extends BroadcastReceiver {
         final Context ctx = context.getApplicationContext();
         createNotificationChannel(ctx);
 
-        SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        // 动态注册 WiFi 连接广播 receiver。
+        // Android 8+ 限制 manifest 静态注册的隐式广播（日志可见
+        // "Background execution not allowed ... STATE_CHANGE"），STATIC 的 STATE_CHANGE 收不到。
+        // 动态注册只要 app 进程存活即可收到，用于及时记录手动连接的非预期 SSID。
+        registerWifiStateReceiver(ctx);
+
+        Context deviceCtx = ctx.createDeviceProtectedStorageContext();
+        SharedPreferences prefs = deviceCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         boolean installDone = prefs.getBoolean(KEY_INSTALL_DONE, false);
         boolean envDone = prefs.getBoolean(KEY_ENV_DONE, false);
-        Log.i(TAG, "Boot detected. installDone=" + installDone + " envDone=" + envDone);
+        Log.i(TAG, "Boot detected. action=" + action + " installDone=" + installDone + " envDone=" + envDone);
 
         final PendingResult pendingResult = goAsync();
 
@@ -267,7 +324,7 @@ public class BootReceiver extends BroadcastReceiver {
     }
 
     private void markEnvDone(Context ctx) {
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        ctx.createDeviceProtectedStorageContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().putBoolean(KEY_ENV_DONE, true).apply();
         Log.i(TAG, "[Env] Marked done.");
     }
@@ -301,7 +358,7 @@ public class BootReceiver extends BroadcastReceiver {
 
         int[] timeoutHolder = new int[]{WIFI_CONNECT_TIMEOUT_DEFAULT_S};
         int[] roundsHolder = new int[]{WIFI_MAX_ROUNDS_DEFAULT};
-        List<String[]> networks = readWifiConfig(timeoutHolder, roundsHolder);
+        List<String[]> networks = readWifiConfig(ctx, timeoutHolder, roundsHolder);
         if (networks == null || networks.isEmpty()) {
             Log.e(TAG, "[WiFi] Config invalid or empty.");
             notifyWifi(ctx, "连接失败，当前配置无效。", 0, 1, false, true);
@@ -309,9 +366,9 @@ public class BootReceiver extends BroadcastReceiver {
         }
         final int timeoutS = timeoutHolder[0];
         final int maxRounds = roundsHolder[0];
-        Log.i(TAG, "[WiFi] Config loaded, " + networks.size() + " SSID(s), timeout=" + timeoutS + "s, rounds=" + maxRounds);
+        Log.i(TAG, "[WiFi] Config loaded, " + networks.size() + " expected SSID(s), timeout=" + timeoutS + "s, rounds=" + maxRounds);
         for (String[] net : networks) {
-            Log.i(TAG, "[WiFi]   - " + net[0]);
+            Log.i(TAG, "[WiFi]   - " + net[0] + (net[1].isEmpty() ? " (manual, no psk)" : " (psk)"));
         }
 
         WifiManager wm = ctx.getSystemService(WifiManager.class);
@@ -320,66 +377,197 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
 
-        // 已连接目标网络则跳过
+        // 已连接目标网络则跳过（含手动固化 SSID）
         for (String[] net : networks) {
-            if (isConnectedTo(wm, net[0])) {
+            if (isConnectedTo(ctx, wm, net[0])) {
                 Log.i(TAG, "[WiFi] Already connected: " + net[0]);
                 notifyWifi(ctx, "已连接: " + net[0], 1, 1, false, true);
                 return;
             }
         }
 
+        // 启动持续监测线程：非 WiFi/蜂窝的互联网源（以太网/USB tether 等）
+        sExternalNetDetected = false;
+        sNetMonStopRequested = false;
+        startNetworkSourceMonitor(ctx);
+
+        try {
+            runWifiAttemptLoop(ctx, wm, networks, timeoutS, maxRounds);
+        } finally {
+            sNetMonStopRequested = true;
+            Log.i(TAG, "[NetMon] Stop requested.");
+        }
+    }
+
+    private void runWifiAttemptLoop(Context ctx, WifiManager wm, List<String[]> networks,
+                                    int timeoutS, int maxRounds) {
         // 确保 WiFi 开启
         if (!wm.isWifiEnabled()) {
             Log.i(TAG, "[WiFi] Enabling WiFi...");
-            wm.setWifiEnabled(true);
+            boolean en = wm.setWifiEnabled(true);
+            Log.i(TAG, "[WiFi] setWifiEnabled result=" + en);
             sleep(3000);
         }
         Log.i(TAG, "[WiFi] WiFi enabled=" + wm.isWifiEnabled());
 
+        // WiFi 开启后可能已由系统自动重连到某个 config/手动 SSID（suggestion 驻留或已保存网络）。
+        // 重新检查一次，命中即直接退出，避免从列表第一个开始空跑一整轮。
+        for (String[] net : networks) {
+            if (isConnectedTo(ctx, wm, net[0])) {
+                Log.i(TAG, "[WiFi] Already connected after wifi on: " + net[0]);
+                notifyWifi(ctx, "已连接: " + net[0], 1, 1, false, true);
+                return;
+            }
+        }
+
+        // 尝试列表 = 仅带 psk 的 config SSID；manual SSID 不做主动连接（依赖系统记忆）
+        List<String[]> attemptList = new ArrayList<>();
+        for (String[] net : networks) {
+            if (net[1] != null && !net[1].isEmpty()) {
+                attemptList.add(net);
+            }
+        }
+        if (attemptList.isEmpty()) {
+            Log.w(TAG, "[WiFi] No psk-configured SSID to attempt.");
+        }
+
         int total = networks.size();
-        int totalAttempts = maxRounds * total;
+        int totalAttempts = maxRounds * Math.max(attemptList.size(), 1);
         int attempt = 0;
         boolean firstAttempt = true;
 
         // 逐个 SSID 尝试，全部试完算一轮
         for (int round = 1; round <= maxRounds; round++) {
-            for (int i = 0; i < total; i++) {
+            for (int i = 0; i < attemptList.size(); i++) {
                 attempt++;
-                String ssid = networks.get(i)[0];
-                String psk  = networks.get(i)[1];
+                String ssid = attemptList.get(i)[0];
+                String psk  = attemptList.get(i)[1];
                 Log.i(TAG, "[WiFi] Trying " + ssid
-                        + " (" + attempt + "/" + totalAttempts + ")");
+                        + " (" + attempt + "/" + totalAttempts + "), round=" + round + "/" + maxRounds);
                 // 第一个 SSID 弹出 head-up，后续静默更新
                 notifyWifi(ctx, "正在尝试连接" + ssid
                         + "(" + round + "/" + maxRounds + ")",
-                        i + 1, total, true, firstAttempt);
+                        i + 1, attemptList.size(), true, firstAttempt);
                 firstAttempt = false;
 
-                // 添加当前 SSID 的 suggestion
-                WifiNetworkSuggestion suggestion = new WifiNetworkSuggestion.Builder()
-                        .setSsid(ssid)
-                        .setWpa2Passphrase(psk)
-                        .setIsAppInteractionRequired(false)
-                        .build();
-                wm.addNetworkSuggestions(Arrays.asList(suggestion));
+                // 添加当前 SSID 的 suggestion（仅 psk 非空时）
+                WifiNetworkSuggestion suggestion = null;
+                if (psk != null && !psk.isEmpty()) {
+                    suggestion = new WifiNetworkSuggestion.Builder()
+                            .setSsid(ssid)
+                            .setWpa2Passphrase(psk)
+                            .setIsAppInteractionRequired(false)
+                            .build();
+                    int addRes = wm.addNetworkSuggestions(Arrays.asList(suggestion));
+                    Log.i(TAG, "[WiFi] addNetworkSuggestions(" + ssid + ")=" + addRes);
+                }
 
-                // 轮询等待连接
+                // 主动触发扫描，唤醒 RF 硬件
+                boolean scanStarted = wm.startScan();
+                Log.i(TAG, "[WiFi] Forced active scan: " + scanStarted);
+
+                // 轮询等待连接（第一阶段：等待关联/获取 IP）
                 for (int t = 0; t < timeoutS; t++) {
-                    if (isConnectedTo(wm, ssid)) {
-                        Log.i(TAG, "[WiFi] Connected: " + ssid);
-                        notifyWifi(ctx, "已连接: " + ssid,
-                                i + 1, total, false, true);
+                    if (sExternalNetDetected) {
+                        Log.i(TAG, "[WiFi] External net detected, exiting.");
+                        notifyWifi(ctx, "已检测到 Ethernet/有线网络，WiFi 处理已自动退出", total, total, false, true);
+                        if (suggestion != null) {
+                            wm.removeNetworkSuggestions(Arrays.asList(suggestion));
+                        }
                         return;
                     }
+
+                    if (isConnectedTo(ctx, wm, ssid)) {
+                        Log.i(TAG, "[WiFi] Connected: " + ssid
+                                + " (suggestion kept to hold connection)");
+                        notifyWifi(ctx, "已连接: " + ssid,
+                                i + 1, attemptList.size(), false, true);
+                        // 注意：不调用 removeNetworkSuggestions。
+                        // suggestion 建立的网络，一旦移除 suggestion，框架会主动断开该 WiFi。
+                        // 工厂流程不涉及手动切网，保留 suggestion 以维持连接。
+                        return;
+                    }
+
+                    // 当前已连到列表内其他 expected 网络（含动态记录的 manual SSID），
+                    // 无需继续为当前目标空跑，直接按已连接处理退出。
+                    // 用 isExpectedSsid 动态判断：STATE_CHANGE receiver 刚记住的手动 SSID
+                    // 也能立即命中，避免线程空跑到整轮结束。
+                    String connectedNow = getConnectedSsid(ctx, wm);
+                    if (connectedNow != null && !connectedNow.equals(ssid)
+                            && isExpectedSsid(ctx, connectedNow)) {
+                        Log.i(TAG, "[WiFi] Already connected to expected: " + connectedNow
+                                + " while trying " + ssid + ", exiting.");
+                        notifyWifi(ctx, "已连接: " + connectedNow,
+                                i + 1, attemptList.size(), false, true);
+                        return;
+                    }
+
+                    WifiInfo pollInfo = wm.getConnectionInfo();
+                    if (pollInfo != null) {
+                        Log.d(TAG, "[WiFi] poll ssid=" + ssid
+                                + " cur=" + pollInfo.getSSID()
+                                + " nid=" + pollInfo.getNetworkId()
+                                + " state=" + pollInfo.getSupplicantState()
+                                + " wifiUp=" + isActiveTransportWifi(ctx)
+                                + " t=" + t);
+                    }
+
                     sleep(1000);
                 }
 
-                // 未连上，移除后试下一个
-                wm.removeNetworkSuggestions(Arrays.asList(suggestion));
-                Log.w(TAG, "[WiFi] Failed: " + ssid);
+                // 第二阶段：主超时已到，但 supplicant 已关联目标 SSID、仅 DHCP 未完成。
+                // 若此时直接 removeNetworkSuggestions 切换下一个，会把正在走 DHCP 的连接掐断。
+                // 给一个收尾窗口等 IP，期间不撤 suggestion。
+                if (isAssociatedTo(wm, ssid)) {
+                    Log.i(TAG, "[WiFi] " + ssid + " associated, DHCP in progress, grace "
+                            + WIFI_DHCP_GRACE_S + "s");
+                    boolean graceDone = false;
+                    for (int g = 0; g < WIFI_DHCP_GRACE_S; g++) {
+                        if (sExternalNetDetected) {
+                            Log.i(TAG, "[WiFi] External net detected during DHCP grace, exiting.");
+                            notifyWifi(ctx, "已检测到 Ethernet/有线网络，WiFi 处理已自动退出", total, total, false, true);
+                            if (suggestion != null) {
+                                wm.removeNetworkSuggestions(Arrays.asList(suggestion));
+                            }
+                            return;
+                        }
+                        if (isConnectedTo(ctx, wm, ssid)) {
+                            Log.i(TAG, "[WiFi] Connected: " + ssid + " (after DHCP grace)");
+                            notifyWifi(ctx, "已连接: " + ssid,
+                                    i + 1, attemptList.size(), false, true);
+                            graceDone = true;
+                            break;
+                        }
+                        WifiInfo gi = wm.getConnectionInfo();
+                        Log.d(TAG, "[WiFi] DHCP grace ssid=" + ssid + " cur="
+                                + (gi != null ? gi.getSSID() : "null")
+                                + " nid=" + (gi != null ? gi.getNetworkId() : -1)
+                                + " ip=" + (gi != null ? gi.getIpAddress() : 0)
+                                + " g=" + g);
+                        sleep(1000);
+                    }
+                    if (graceDone) {
+                        return;
+                    }
+                }
+
+                // 未连上（或关联都没建立/收尾窗口耗尽），移除 suggestion 后试下一个
+                if (suggestion != null) {
+                    wm.removeNetworkSuggestions(Arrays.asList(suggestion));
+                }
+                Log.w(TAG, "[WiFi] Failed: " + ssid + " (not connected within "
+                        + timeoutS + "s + DHCP grace)");
             }
             Log.w(TAG, "[WiFi] Round " + round + "/" + maxRounds + " done.");
+        }
+
+        // 全轮失败后：若此刻已【真实】连上非预期网络（如用户在尝试期间手动连接），记住并退出
+        String curSsid = getConnectedSsid(ctx, wm);
+        if (curSsid != null && !isExpectedSsid(ctx, curSsid)) {
+            Log.i(TAG, "[WiFi] All attempts failed but connected to external: " + curSsid);
+            rememberManualWifi(ctx, curSsid);
+            notifyWifi(ctx, "已连接: " + curSsid, total, total, false, true);
+            return;
         }
 
         notifyWifi(ctx, "WiFi 连接失败",
@@ -387,23 +575,156 @@ public class BootReceiver extends BroadcastReceiver {
         Log.e(TAG, "[WiFi] All " + totalAttempts + " attempts failed.");
     }
 
-    private boolean isConnectedTo(WifiManager wm, String ssid) {
+    private String getCurrentSsid(WifiManager wm) {
         WifiInfo info = wm.getConnectionInfo();
-        if (info != null && info.getNetworkId() != -1) {
-            String cur = info.getSSID();
-            if (cur != null) {
-                return cur.replace("\"", "").equals(ssid);
+        if (info == null || info.getNetworkId() == -1) return null;
+        String cur = info.getSSID();
+        if (cur == null) return null;
+        cur = cur.replace("\"", "");
+        if ("<unknown ssid>".equals(cur)) return null;
+        return cur;
+    }
+
+    /**
+     * 返回当前【真实】已连接的 SSID（supplicant COMPLETED + 已分配 IP + 活动网络为 WiFi），否则 null。
+     */
+    private String getConnectedSsid(Context ctx, WifiManager wm) {
+        if (!isActiveTransportWifi(ctx)) return null;
+        String cur = getCurrentSsid(wm);
+        if (cur == null) return null;
+        WifiInfo info = wm.getConnectionInfo();
+        if (info != null && info.getSupplicantState() == SupplicantState.COMPLETED
+                && info.getIpAddress() != 0) {
+            return cur;
+        }
+        return null;
+    }
+
+    /**
+     * 是否已【关联】到指定 SSID（supplicant COMPLETED 但可能 DHCP 尚未完成）。
+     * 用于判断是否应进入 DHCP 收尾窗口而非直接换下一个 SSID。
+     */
+    private boolean isAssociatedTo(WifiManager wm, String ssid) {
+        if (ssid == null) return false;
+        WifiInfo info = wm.getConnectionInfo();
+        if (info == null || info.getNetworkId() == -1) return false;
+        if (info.getSupplicantState() != SupplicantState.COMPLETED) return false;
+        String cur = info.getSSID();
+        if (cur == null) return false;
+        cur = cur.replace("\"", "");
+        return cur.equals(ssid);
+    }
+
+    /**
+     * 判断是否【真实】连接到指定 SSID：
+     * 1) supplicant 状态必须是 COMPLETED（排除关联/获取IP中间态）；
+     * 2) 已分配 IP（DHCP 完成，排除无地址的假连接）；
+     * 3) ConnectivityManager 活动网络必须是 WiFi 传输（排除残留缓存误判）。
+     */
+    private boolean isConnectedTo(Context ctx, WifiManager wm, String ssid) {
+        if (ssid == null) return false;
+        WifiInfo info = wm.getConnectionInfo();
+        if (info == null || info.getNetworkId() == -1) {
+            return false;
+        }
+        SupplicantState st = info.getSupplicantState();
+        if (st != SupplicantState.COMPLETED) {
+            Log.d(TAG, "[WiFi] not COMPLETED for " + ssid + ", state=" + st);
+            return false;
+        }
+        if (info.getIpAddress() == 0) {
+            Log.d(TAG, "[WiFi] " + ssid + " COMPLETED but no IP yet (DHCP pending)");
+            return false;
+        }
+        String cur = info.getSSID();
+        if (cur == null) return false;
+        cur = cur.replace("\"", "");
+        if (!cur.equals(ssid)) return false;
+        if (!isActiveTransportWifi(ctx)) {
+            Log.d(TAG, "[WiFi] " + ssid + " matches but active network not WiFi");
+            return false;
+        }
+        return true;
+    }
+
+    private boolean isActiveTransportWifi(Context ctx) {
+        try {
+            ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
+            if (cm == null) return false;
+            Network active = cm.getActiveNetwork();
+            if (active == null) return false;
+            NetworkCapabilities nc = cm.getNetworkCapabilities(active);
+            if (nc == null) return false;
+            return nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        } catch (Exception e) {
+            Log.e(TAG, "[WiFi] isActiveTransportWifi error", e);
+            return false;
+        }
+    }
+
+    private boolean isExpectedSsid(Context ctx, String ssid) {
+        if (ssid == null || ssid.isEmpty()) return false;
+        int[] t = new int[]{WIFI_CONNECT_TIMEOUT_DEFAULT_S};
+        int[] r = new int[]{WIFI_MAX_ROUNDS_DEFAULT};
+        List<String[]> networks = readWifiConfig(ctx, t, r);
+        if (networks != null) {
+            for (String[] net : networks) {
+                if (net[0].equals(ssid)) return true;
             }
         }
         return false;
     }
 
-    private List<String[]> readWifiConfig(int[] timeoutHolder, int[] roundsHolder) {
+    /**
+     * 读取 WiFi 配置（config + 手动固化 SSID），带解析缓存。
+     * 返回列表元素为 {ssid, psk}；manual SSID 的 psk 为空串。
+     */
+    private List<String[]> readWifiConfig(Context ctx, int[] timeoutHolder, int[] roundsHolder) {
+        List<String[]> list = new ArrayList<>();
+        long now = System.currentTimeMillis();
+        if (now - sConfigParsedAt > CONFIG_CACHE_TTL_MS) {
+            synchronized (CONFIG_LOCK) {
+                if (now - sConfigParsedAt > CONFIG_CACHE_TTL_MS) {
+                    int[] t = new int[]{WIFI_CONNECT_TIMEOUT_DEFAULT_S};
+                    int[] r = new int[]{WIFI_MAX_ROUNDS_DEFAULT};
+                    List<String[]> parsed = parseWifiConfigFile(t, r);
+                    if (parsed != null) {
+                        sCachedConfig = parsed;
+                        sCachedTimeout = t[0];
+                        sCachedRounds = r[0];
+                        sConfigParsedAt = System.currentTimeMillis();
+                        Log.i(TAG, "[WiFi] Config file parsed: " + parsed.size() + " network(s), timeout=" + t[0] + "s, rounds=" + r[0]);
+                    }
+                }
+            }
+        }
+        timeoutHolder[0] = sCachedTimeout;
+        roundsHolder[0] = sCachedRounds;
+        if (!sCachedConfig.isEmpty()) {
+            for (String[] net : sCachedConfig) {
+                list.add(new String[]{net[0], net[1]});
+            }
+        } else {
+            Log.w(TAG, "[WiFi] No config networks (file missing/empty)");
+        }
+
+        SharedPreferences prefs = ctx.createDeviceProtectedStorageContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        Set<String> manualWifis = prefs.getStringSet("manual_wifis", null);
+        if (manualWifis != null) {
+            for (String ssid : manualWifis) {
+                list.add(new String[]{ssid, ""});
+            }
+            Log.i(TAG, "[WiFi] Merged " + manualWifis.size() + " manual SSID(s)");
+        }
+        return list;
+    }
+
+    private List<String[]> parseWifiConfigFile(int[] timeoutHolder, int[] roundsHolder) {
         List<String[]> list = new ArrayList<>();
         File f = new File(WIFI_CONFIG_PATH);
         if (!f.exists()) {
             Log.w(TAG, "[WiFi] Config not found: " + WIFI_CONFIG_PATH);
-            return null;
+            return list;
         }
         try (InputStream in = new FileInputStream(f)) {
             XmlPullParser parser = Xml.newPullParser();
@@ -424,9 +745,17 @@ public class BootReceiver extends BroadcastReceiver {
                     String text = parser.getText().trim();
                     if (!text.isEmpty()) {
                         if ("timeout".equals(currentTag)) {
-                            timeoutHolder[0] = Integer.parseInt(text);
+                            try {
+                                timeoutHolder[0] = Integer.parseInt(text);
+                            } catch (NumberFormatException e) {
+                                Log.e(TAG, "[WiFi] Bad timeout value: " + text, e);
+                            }
                         } else if ("rounds".equals(currentTag)) {
-                            roundsHolder[0] = Integer.parseInt(text);
+                            try {
+                                roundsHolder[0] = Integer.parseInt(text);
+                            } catch (NumberFormatException e) {
+                                Log.e(TAG, "[WiFi] Bad rounds value: " + text, e);
+                            }
                         }
                     }
                 } else if (event == XmlPullParser.END_TAG) {
@@ -436,9 +765,169 @@ public class BootReceiver extends BroadcastReceiver {
             }
         } catch (Exception e) {
             Log.e(TAG, "[WiFi] Config parse error", e);
-            return null;
         }
         return list;
+    }
+
+    // ==================== 网络源持续监测 ====================
+
+    private void startNetworkSourceMonitor(Context ctx) {
+        new Thread(() -> {
+            PowerManager.WakeLock wl = acquireWakeLock(ctx, "PI:netmon");
+            try {
+                Log.i(TAG, "[NetMon] Monitor started.");
+                while (!sNetMonStopRequested) {
+                    boolean up = isNonWifiInternetLinkedUp(ctx);
+                    if (up && !sExternalNetDetected) {
+                        Log.i(TAG, "[NetMon] Non-WiFi/cellular internet source detected (carrier up).");
+                    }
+                    sExternalNetDetected = up;
+                    sleep(NETMON_POLL_INTERVAL_MS);
+                }
+                Log.i(TAG, "[NetMon] Monitor stopped.");
+            } catch (Exception e) {
+                Log.e(TAG, "[NetMon] crash", e);
+            } finally {
+                releaseWakeLock(wl);
+            }
+        }, "PI-NetMon").start();
+    }
+
+    /**
+     * 检测是否存在非 WiFi、非蜂窝的互联网源已接入且可用。
+     * 两层判断：
+     * 1) ConnectivityManager：当前已有非 WiFi/蜂窝传输（ETHERNET/USB/BLUETOOTH/VPN）的可用网络；
+     * 2) sysfs 兜底：存在未在 WiFi/蜂窝/虚拟名单内的接口且链路 up（覆盖 tether 尚未注册网络时）。
+     */
+    private boolean isNonWifiInternetLinkedUp(Context ctx) {
+        if (hasNonWifiNetworkCapabilities(ctx)) {
+            return true;
+        }
+        return isExternalInterfaceCarrierUp();
+    }
+
+    private boolean hasNonWifiNetworkCapabilities(Context ctx) {
+        try {
+            ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
+            if (cm == null) return false;
+            Network[] networks = cm.getAllNetworks();
+            if (networks == null) return false;
+            for (Network n : networks) {
+                NetworkCapabilities nc = cm.getNetworkCapabilities(n);
+                if (nc == null) continue;
+                boolean isWifi = nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+                boolean isCellular = nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+                if (!isWifi && !isCellular
+                        && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
+                    Log.i(TAG, "[NetMon] Non-WiFi/cellular network available: "
+                            + nc.toString());
+                    return true;
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "[NetMon] hasNonWifiNetworkCapabilities error", e);
+        }
+        return false;
+    }
+
+    private boolean isExternalInterfaceCarrierUp() {
+        try {
+            File netDir = new File("/sys/class/net");
+            File[] interfaces = netDir.listFiles();
+            if (interfaces != null) {
+                for (File iface : interfaces) {
+                    String name = iface.getName();
+                    if (name == null || name.equals("lo")) continue;
+                    // 排除 WiFi（wlan/p2p）与蜂窝（rmnet/r_rmnet/wwan/ccmni）
+                    if (name.startsWith("wlan") || name.startsWith("p2p")
+                            || name.startsWith("rmnet") || name.startsWith("r_rmnet")
+                            || name.startsWith("wwan") || name.startsWith("ccmni")) continue;
+                    // 排除虚拟/隧道接口，避免 carrier 误判
+                    if (name.startsWith("dummy") || name.startsWith("sit")
+                            || name.startsWith("ip_vti") || name.startsWith("ip6")
+                            || name.startsWith("bond") || name.startsWith("tun")
+                            || name.startsWith("tap") || name.startsWith("gretap")
+                            || name.startsWith("veth") || name.startsWith("erspan")
+                            || name.startsWith("ifb")) continue;
+                    File carrier = new File(iface, "carrier");
+                    if (carrier.exists()) {
+                        try (BufferedReader cbr = new BufferedReader(new FileReader(carrier))) {
+                            String c = cbr.readLine();
+                            if ("1".equals(c)) {
+                                Log.i(TAG, "[NetMon] Interface " + name + " carrier up.");
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "[NetMon] Error checking interfaces via sysfs", e);
+        }
+        return false;
+    }
+
+    // ==================== 动态 WiFi 状态 receiver ====================
+
+    /**
+     * 动态注册 NETWORK_STATE_CHANGED_ACTION receiver。
+     * Android 8+ 对 manifest 静态注册的隐式广播施加后台限制，
+     * 而动态注册只要 app 进程存活即可持续收到，能及时捕获手动连接的非预期 SSID。
+     */
+    private void registerWifiStateReceiver(Context ctx) {
+        if (sWifiStateReceiver != null) return;
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent intent) {
+                if (!WifiManager.NETWORK_STATE_CHANGED_ACTION.equals(intent.getAction())) return;
+                android.net.NetworkInfo ni = intent.getParcelableExtra(WifiManager.EXTRA_NETWORK_INFO);
+                if (ni == null || !ni.isConnected()) return;
+                Context app = c.getApplicationContext();
+                WifiManager wm = app.getSystemService(WifiManager.class);
+                if (wm == null) return;
+                WifiInfo info = wm.getConnectionInfo();
+                if (info == null || info.getNetworkId() == -1
+                        || info.getSupplicantState() != SupplicantState.COMPLETED) {
+                    return;
+                }
+                String ssid = info.getSSID();
+                if (ssid == null) return;
+                ssid = ssid.replace("\"", "");
+                if (isExpectedSsid(app, ssid)) {
+                    Log.i(TAG, "[WiFi] Dynamic STATE_CHANGE connected expected: " + ssid);
+                } else {
+                    Log.i(TAG, "[WiFi] Dynamic STATE_CHANGE caught manual Wi-Fi: " + ssid);
+                    rememberManualWifi(app, ssid);
+                }
+            }
+        };
+        try {
+            IntentFilter filter = new IntentFilter(WifiManager.NETWORK_STATE_CHANGED_ACTION);
+            ctx.registerReceiver(receiver, filter);
+            sWifiStateReceiver = receiver;
+            Log.i(TAG, "[WiFi] Dynamic STATE_CHANGE receiver registered.");
+        } catch (Exception e) {
+            Log.e(TAG, "[WiFi] registerWifiStateReceiver error", e);
+        }
+    }
+
+    // ==================== 手动 SSID 固化 ====================
+
+    private synchronized void rememberManualWifi(Context ctx, String ssid) {
+        if (ssid == null || ssid.isEmpty() || "<unknown ssid>".equals(ssid)) {
+            Log.w(TAG, "[WiFi] rememberManualWifi: skip invalid ssid=" + ssid);
+            return;
+        }
+        SharedPreferences prefs = ctx.createDeviceProtectedStorageContext()
+                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        Set<String> manualWifis = prefs.getStringSet("manual_wifis", new HashSet<>());
+        Set<String> newSet = new HashSet<>(manualWifis);
+        if (newSet.add(ssid)) {
+            boolean ok = prefs.edit().putStringSet("manual_wifis", newSet).commit();
+            Log.i(TAG, "[WiFi] Remembered manual Wi-Fi: " + ssid + " (commit=" + ok + ")");
+        } else {
+            Log.i(TAG, "[WiFi] Manual Wi-Fi already known: " + ssid);
+        }
     }
 
     // ==================== PackageInstaller ====================
@@ -585,7 +1074,7 @@ public class BootReceiver extends BroadcastReceiver {
     }
 
     private void markInstallDone(Context ctx) {
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        ctx.createDeviceProtectedStorageContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                 .edit().putBoolean(KEY_INSTALL_DONE, true).apply();
         Log.i(TAG, "[Install] Marked done.");
     }
