@@ -204,6 +204,8 @@ public class BootReceiver extends BroadcastReceiver {
             new Thread(() -> {
                 PowerManager.WakeLock wl = acquireWakeLock(ctx, "PI:wifi");
                 try {
+                    // 立即接管 WiFi：关闭 WiFi，阻止系统自动重连，再统一开启按序连接。
+                    takeOverWifiControl(ctx);
                     notifyWifi(ctx, "WiFi 硬件正在初始化。", 0, 1, true, true);
                     Thread.sleep(5000);
                     runWifiStateMachine(ctx);
@@ -377,21 +379,24 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
 
-        // 已连接目标网络则跳过（含手动固化 SSID）
-        for (String[] net : networks) {
-            if (isConnectedTo(ctx, wm, net[0])) {
-                Log.i(TAG, "[WiFi] Already connected: " + net[0]);
-                notifyWifi(ctx, "已连接: " + net[0], 1, 1, false, true);
-                return;
-            }
-        }
-
-        // 启动持续监测线程：非 WiFi/蜂窝的互联网源（以太网/USB tether 等）
+        // 先启动持续监测线程：非 WiFi/蜂窝的互联网源（以太网/USB tether 等）。
+        // 注意：必须在「已连接 expected」检查之前启动——开机时系统可能已自动重连到
+        // config/手动 SSID（suggestion 驻留 + 系统记忆），若先检查已连接并直接 return，
+        // NetMon 将从未启动，之后插入以太网时无人监测。
         sExternalNetDetected = false;
         sNetMonStopRequested = false;
         startNetworkSourceMonitor(ctx);
 
         try {
+            // 已连接目标网络则跳过（含手动固化 SSID），但仍保持以太网监测运行
+            for (String[] net : networks) {
+                if (isConnectedTo(ctx, wm, net[0])) {
+                    Log.i(TAG, "[WiFi] Already connected: " + net[0]);
+                    notifyWifi(ctx, "已连接: " + net[0], 1, 1, false, true);
+                    return;
+                }
+            }
+
             runWifiAttemptLoop(ctx, wm, networks, timeoutS, maxRounds);
         } finally {
             sNetMonStopRequested = true;
@@ -868,6 +873,27 @@ public class BootReceiver extends BroadcastReceiver {
     }
 
     // ==================== 动态 WiFi 状态 receiver ====================
+
+    /**
+     * 开机初期接管 WiFi 控制权：立即关闭 WiFi，阻止系统自动重连已保存网络。
+     * 等待关闭完成后由 runWifiStateMachine 统一开启并按 config 顺序连接。
+     */
+    private void takeOverWifiControl(Context ctx) {
+        WifiManager wm = ctx.getSystemService(WifiManager.class);
+        if (wm == null) return;
+        if (!wm.isWifiEnabled()) {
+            Log.i(TAG, "[WiFi] Takeover: WiFi already off.");
+            return;
+        }
+        Log.i(TAG, "[WiFi] Takeover: disabling WiFi to prevent auto-reconnect.");
+        boolean ok = wm.setWifiEnabled(false);
+        Log.i(TAG, "[WiFi] Takeover: setWifiEnabled(false)=" + ok);
+        for (int i = 0; i < 10; i++) {
+            if (!wm.isWifiEnabled()) break;
+            sleep(1000);
+        }
+        Log.i(TAG, "[WiFi] Takeover: WiFi off=" + !wm.isWifiEnabled());
+    }
 
     /**
      * 动态注册 NETWORK_STATE_CHANGED_ACTION receiver。
