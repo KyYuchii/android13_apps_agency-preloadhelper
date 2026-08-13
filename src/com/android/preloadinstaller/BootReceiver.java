@@ -14,6 +14,7 @@ import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.wifi.SupplicantState;
 import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
@@ -72,6 +73,7 @@ public class BootReceiver extends BroadcastReceiver {
     private static final long NETMON_POLL_INTERVAL_MS = 1000L;
     private static volatile boolean sExternalNetDetected;
     private static volatile boolean sNetMonStopRequested;
+    private static volatile boolean sSysfsNotReadableLogged;
 
     // ---- 环境部署 ----
     private static final String KEY_ENV_DONE = "env_done";
@@ -166,6 +168,9 @@ public class BootReceiver extends BroadcastReceiver {
         int criticalCount = (installDone ? 0 : 1) + (envDone ? 0 : 1);
         final CountDownLatch doneLatch = new CountDownLatch(Math.max(criticalCount, 1));
 
+        // WiFi 线程是否启动的同步 latch（协调线程需等 WiFi 完成后才停止 NetMon）
+        final CountDownLatch wifiLatch = new CountDownLatch(1);
+
         // 无关键线程时立即释放
         if (criticalCount == 0) doneLatch.countDown();
 
@@ -204,6 +209,12 @@ public class BootReceiver extends BroadcastReceiver {
             new Thread(() -> {
                 PowerManager.WakeLock wl = acquireWakeLock(ctx, "PI:wifi");
                 try {
+                    // 启动以太网/非 WiFi 互联网源监测线程，独立于 WiFi 状态机运行：
+                    // 即使 WiFi 已连（终态），以太网插入时仍会被监测到，以太网优先级高于 WiFi。
+                    sExternalNetDetected = false;
+                    sNetMonStopRequested = false;
+                    startNetworkSourceMonitor(ctx);
+
                     // 立即接管 WiFi：关闭 WiFi，阻止系统自动重连，再统一开启按序连接。
                     takeOverWifiControl(ctx);
                     notifyWifi(ctx, "WiFi 硬件正在初始化。", 0, 1, true, true);
@@ -212,18 +223,30 @@ public class BootReceiver extends BroadcastReceiver {
                 } catch (Exception e) {
                     Log.e(TAG, "[WiFi] crash", e);
                 } finally {
+                    // 注意：不在此停止 NetMon。NetMon 独立持续监测以太网，
+                    // 生命周期与整个开机流程（协调线程）一致。
                     releaseWakeLock(wl);
+                    wifiLatch.countDown();
                 }
             }, "PI-WiFi").start();
+        } else {
+            // 未启动 WiFi 线程（首次开机等场景），立即释放 wifiLatch
+            wifiLatch.countDown();
         }
 
-        // ---- 协调线程：等安装+环境完成后倒计时重启 ----
+        // ---- 协调线程：等安装+环境+WiFi 完成后收尾 ----
         final boolean needReboot = !envDone && !isFullBoot;
         new Thread(() -> {
             try {
                 doneLatch.await(15, TimeUnit.MINUTES);
+                wifiLatch.await(15, TimeUnit.MINUTES);
             } catch (InterruptedException ignored) { }
             Log.i(TAG, "Critical threads done.");
+
+            // 部署流程收尾：停止以太网/非 WiFi 互联网源监测线程，
+            // 避免其持有的 WakeLock 使进程在开机流程结束后仍常驻。
+            sNetMonStopRequested = true;
+            Log.i(TAG, "[NetMon] Stop requested by coordinator.");
 
             if (needReboot) {
                 Log.i(TAG, "[Coordinator] Env deployed, rebooting in 5s.");
@@ -358,6 +381,15 @@ public class BootReceiver extends BroadcastReceiver {
     private void runWifiStateMachine(Context ctx) {
         Log.i(TAG, "[WiFi] START");
 
+        // 若以太网/非 WiFi 互联网源已接入，直接跳过 WiFi 连接检测。
+        // 以太网优先级高于 WiFi；此处同步主动检测一次（不等 NetMon 异步更新），
+        // 覆盖「开机即插入以太网」的场景。
+        if (sExternalNetDetected || isNonWifiInternetLinkedUp(ctx)) {
+            Log.i(TAG, "[WiFi] Ethernet/other net already up, skipping WiFi detection.");
+            notifyWifi(ctx, "已检测到 Ethernet/有线网络，优先使用", 1, 1, false, true);
+            return;
+        }
+
         int[] timeoutHolder = new int[]{WIFI_CONNECT_TIMEOUT_DEFAULT_S};
         int[] roundsHolder = new int[]{WIFI_MAX_ROUNDS_DEFAULT};
         List<String[]> networks = readWifiConfig(ctx, timeoutHolder, roundsHolder);
@@ -379,29 +411,18 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
 
-        // 先启动持续监测线程：非 WiFi/蜂窝的互联网源（以太网/USB tether 等）。
-        // 注意：必须在「已连接 expected」检查之前启动——开机时系统可能已自动重连到
-        // config/手动 SSID（suggestion 驻留 + 系统记忆），若先检查已连接并直接 return，
-        // NetMon 将从未启动，之后插入以太网时无人监测。
-        sExternalNetDetected = false;
-        sNetMonStopRequested = false;
-        startNetworkSourceMonitor(ctx);
-
-        try {
-            // 已连接目标网络则跳过（含手动固化 SSID），但仍保持以太网监测运行
-            for (String[] net : networks) {
-                if (isConnectedTo(ctx, wm, net[0])) {
-                    Log.i(TAG, "[WiFi] Already connected: " + net[0]);
-                    notifyWifi(ctx, "已连接: " + net[0], 1, 1, false, true);
-                    return;
-                }
+        // 已连接目标网络则跳过（含手动固化 SSID）。
+        // 注意：NetMon 已由 WiFi 线程启动并独立运行，不会因 WiFi 终态而停止，
+        // 以太网插入时仍会被监测到（以太网优先级高于 WiFi）。
+        for (String[] net : networks) {
+            if (isConnectedTo(ctx, wm, net[0])) {
+                Log.i(TAG, "[WiFi] Already connected: " + net[0]);
+                notifyWifi(ctx, "已连接: " + net[0], 1, 1, false, true);
+                return;
             }
-
-            runWifiAttemptLoop(ctx, wm, networks, timeoutS, maxRounds);
-        } finally {
-            sNetMonStopRequested = true;
-            Log.i(TAG, "[NetMon] Stop requested.");
         }
+
+        runWifiAttemptLoop(ctx, wm, networks, timeoutS, maxRounds);
     }
 
     private void runWifiAttemptLoop(Context ctx, WifiManager wm, List<String[]> networks,
@@ -777,6 +798,40 @@ public class BootReceiver extends BroadcastReceiver {
     // ==================== 网络源持续监测 ====================
 
     private void startNetworkSourceMonitor(Context ctx) {
+        ConnectivityManager cm = ctx.getSystemService(ConnectivityManager.class);
+
+        // 通过 NetworkCallback 实时监听以太网传输（USB 以太网/RJ45）。
+        // 真实以太网插入后系统建立 network agent（配好 IP）即触发 onAvailable，
+        // 比轮询 getAllNetworks 更及时。
+        ConnectivityManager.NetworkCallback ethernetCb = null;
+        if (cm != null) {
+            try {
+                NetworkRequest req = new NetworkRequest.Builder()
+                        .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                        .build();
+                ethernetCb = new ConnectivityManager.NetworkCallback() {
+                    @Override
+                    public void onAvailable(Network network) {
+                        Log.i(TAG, "[NetMon] Ethernet network available.");
+                        sExternalNetDetected = true;
+                        notifyWifi(ctx, "已检测到 Ethernet/有线网络，优先使用", 1, 1, false, true);
+                    }
+
+                    @Override
+                    public void onLost(Network network) {
+                        Log.i(TAG, "[NetMon] Ethernet network lost.");
+                        sExternalNetDetected = false;
+                    }
+                };
+                cm.registerNetworkCallback(req, ethernetCb);
+                Log.i(TAG, "[NetMon] Ethernet NetworkCallback registered.");
+            } catch (Exception e) {
+                Log.e(TAG, "[NetMon] registerNetworkCallback error", e);
+                ethernetCb = null;
+            }
+        }
+
+        final ConnectivityManager.NetworkCallback cb = ethernetCb;
         new Thread(() -> {
             PowerManager.WakeLock wl = acquireWakeLock(ctx, "PI:netmon");
             try {
@@ -785,6 +840,11 @@ public class BootReceiver extends BroadcastReceiver {
                     boolean up = isNonWifiInternetLinkedUp(ctx);
                     if (up && !sExternalNetDetected) {
                         Log.i(TAG, "[NetMon] Non-WiFi/cellular internet source detected (carrier up).");
+                        // 以太网优先于 WiFi：即使 WiFi 已连，也提示以太网可用，
+                        // 让系统有机会将以太网作为默认网络。
+                        notifyWifi(ctx, "已检测到 Ethernet/有线网络，优先使用", 1, 1, false, true);
+                    } else if (!up && sExternalNetDetected) {
+                        Log.i(TAG, "[NetMon] External source gone.");
                     }
                     sExternalNetDetected = up;
                     sleep(NETMON_POLL_INTERVAL_MS);
@@ -793,6 +853,9 @@ public class BootReceiver extends BroadcastReceiver {
             } catch (Exception e) {
                 Log.e(TAG, "[NetMon] crash", e);
             } finally {
+                if (cb != null) {
+                    try { cm.unregisterNetworkCallback(cb); } catch (Exception ignored) { }
+                }
                 releaseWakeLock(wl);
             }
         }, "PI-NetMon").start();
@@ -839,29 +902,38 @@ public class BootReceiver extends BroadcastReceiver {
         try {
             File netDir = new File("/sys/class/net");
             File[] interfaces = netDir.listFiles();
-            if (interfaces != null) {
-                for (File iface : interfaces) {
-                    String name = iface.getName();
-                    if (name == null || name.equals("lo")) continue;
-                    // 排除 WiFi（wlan/p2p）与蜂窝（rmnet/r_rmnet/wwan/ccmni）
-                    if (name.startsWith("wlan") || name.startsWith("p2p")
-                            || name.startsWith("rmnet") || name.startsWith("r_rmnet")
-                            || name.startsWith("wwan") || name.startsWith("ccmni")) continue;
-                    // 排除虚拟/隧道接口，避免 carrier 误判
-                    if (name.startsWith("dummy") || name.startsWith("sit")
-                            || name.startsWith("ip_vti") || name.startsWith("ip6")
-                            || name.startsWith("bond") || name.startsWith("tun")
-                            || name.startsWith("tap") || name.startsWith("gretap")
-                            || name.startsWith("veth") || name.startsWith("erspan")
-                            || name.startsWith("ifb")) continue;
-                    File carrier = new File(iface, "carrier");
-                    if (carrier.exists()) {
-                        try (BufferedReader cbr = new BufferedReader(new FileReader(carrier))) {
-                            String c = cbr.readLine();
-                            if ("1".equals(c)) {
-                                Log.i(TAG, "[NetMon] Interface " + name + " carrier up.");
-                                return true;
-                            }
+            if (interfaces == null) {
+                // system_app 读 /sys/class/net 被 SELinux 拒绝（listFiles 返回 null），
+                // 属预期：ConnectivityManager/NetworkCallback 是主检测路径。
+                // 仅首次记录一次，避免每 1s 刷屏。
+                if (!sSysfsNotReadableLogged) {
+                    sSysfsNotReadableLogged = true;
+                    Log.w(TAG, "[NetMon] /sys/class/net not readable (SELinux), "
+                            + "ethernet detection via ConnectivityManager/NetworkCallback.");
+                }
+                return false;
+            }
+            for (File iface : interfaces) {
+                String name = iface.getName();
+                if (name == null || name.equals("lo")) continue;
+                // 排除 WiFi（wlan/p2p）与蜂窝（rmnet/r_rmnet/wwan/ccmni）
+                if (name.startsWith("wlan") || name.startsWith("p2p")
+                        || name.startsWith("rmnet") || name.startsWith("r_rmnet")
+                        || name.startsWith("wwan") || name.startsWith("ccmni")) continue;
+                // 排除虚拟/隧道接口，避免 carrier 误判
+                if (name.startsWith("dummy") || name.startsWith("sit")
+                        || name.startsWith("ip_vti") || name.startsWith("ip6")
+                        || name.startsWith("bond") || name.startsWith("tun")
+                        || name.startsWith("tap") || name.startsWith("gretap")
+                        || name.startsWith("veth") || name.startsWith("erspan")
+                        || name.startsWith("ifb")) continue;
+                File carrier = new File(iface, "carrier");
+                if (carrier.exists()) {
+                    try (BufferedReader cbr = new BufferedReader(new FileReader(carrier))) {
+                        String c = cbr.readLine();
+                        if ("1".equals(c)) {
+                            Log.i(TAG, "[NetMon] Interface " + name + " carrier up.");
+                            return true;
                         }
                     }
                 }
