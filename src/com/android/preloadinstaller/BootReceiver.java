@@ -79,6 +79,9 @@ public class BootReceiver extends BroadcastReceiver {
     private static final String KEY_ENV_DONE = "env_done";
     private static final String ENV_SNAPSHOT_PATH = "/product/etc/preloads/env_mask_full_snapshot.tar.gz";
 
+    // ---- Play Store 系统应用自动更新 ----
+    private static final String KEY_PLAY_UPDATE_DONE = "play_update_done";
+
     // ---- 通知 ----
     private static final String CHANNEL_ID = "preload_installer";
     private static final int NOTIF_INSTALL = 1;
@@ -160,12 +163,14 @@ public class BootReceiver extends BroadcastReceiver {
         SharedPreferences prefs = deviceCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
         boolean installDone = prefs.getBoolean(KEY_INSTALL_DONE, false);
         boolean envDone = prefs.getBoolean(KEY_ENV_DONE, false);
-        Log.i(TAG, "Boot detected. action=" + action + " installDone=" + installDone + " envDone=" + envDone);
+        boolean playUpdateDone = prefs.getBoolean(KEY_PLAY_UPDATE_DONE, false);
+        Log.i(TAG, "Boot detected. action=" + action + " installDone=" + installDone + " envDone=" + envDone + " playUpdateDone=" + playUpdateDone);
 
         final PendingResult pendingResult = goAsync();
 
-        // 关键线程数：安装(0或1) + 环境(0或1)，不含 WiFi
-        int criticalCount = (installDone ? 0 : 1) + (envDone ? 0 : 1);
+        // 关键线程数：安装(0或1) + 环境(0或1) + Play Store 自动更新(0或1)，不含 WiFi
+        boolean playUpdateRuns = envDone && isFullBoot && !playUpdateDone;
+        int criticalCount = (installDone ? 0 : 1) + (envDone ? 0 : 1) + (playUpdateRuns ? 1 : 0);
         final CountDownLatch doneLatch = new CountDownLatch(Math.max(criticalCount, 1));
 
         // WiFi 线程是否启动的同步 latch（协调线程需等 WiFi 完成后才停止 NetMon）
@@ -232,6 +237,39 @@ public class BootReceiver extends BroadcastReceiver {
         } else {
             // 未启动 WiFi 线程（首次开机等场景），立即释放 wifiLatch
             wifiLatch.countDown();
+        }
+
+        // ---- Play Store 自动更新线程（仅完全启动后 + 环境已部署 + 尚未执行过） ----
+        // 独立于 WiFi 线程运行：自身等待网络连通 + ping 通 google.com，
+        // 再踹 Finsky job scheduler 完成系统应用更新。成功后才写入完成标志，
+        // 后续开机自动跳过。
+        if (playUpdateRuns) {
+            new Thread(() -> {
+                // 更新流程可能长达 10min(等网络/充电) + 15s(签入) + 90s(Pass1) + Pass2，
+                // 使用 30 分钟 wakelock 覆盖全程。
+                PowerManager pm = ctx.getSystemService(PowerManager.class);
+                PowerManager.WakeLock wl = pm != null
+                        ? pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PI:playupdate")
+                        : null;
+                if (wl != null) wl.acquire(30 * 60 * 1000L);
+                try {
+                    PlayStoreAutoUpdater updater = new PlayStoreAutoUpdater(ctx);
+                    updater.run();
+                    if (updater.isSuccess()) {
+                        ctx.createDeviceProtectedStorageContext()
+                                .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                                .edit().putBoolean(KEY_PLAY_UPDATE_DONE, true).apply();
+                        Log.i(TAG, "[PlayUpdate] Marked done.");
+                    } else {
+                        Log.w(TAG, "[PlayUpdate] Not completed, will retry on next boot.");
+                    }
+                } catch (Exception e) {
+                    Log.e(TAG, "[PlayUpdate] crash", e);
+                } finally {
+                    releaseWakeLock(wl);
+                    doneLatch.countDown();
+                }
+            }, "PI-PlayUpdate").start();
         }
 
         // ---- 协调线程：等安装+环境+WiFi 完成后收尾 ----
