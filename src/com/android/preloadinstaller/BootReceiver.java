@@ -240,13 +240,14 @@ public class BootReceiver extends BroadcastReceiver {
         }
 
         // ---- Play Store 自动更新线程（仅完全启动后 + 环境已部署 + 尚未执行过） ----
-        // 独立于 WiFi 线程运行：自身等待网络连通 + ping 通 google.com，
-        // 再踹 Finsky job scheduler 完成系统应用更新。成功后才写入完成标志，
-        // 后续开机自动跳过。
+        // 独立于 WiFi 线程运行：双状态限位（联网+ping google）满足后
+        // 用 dumpsys 模拟 AC/不限流量/force-idle，踹 Finsky job scheduler
+        // 完成系统应用更新，等 Finsky 流量跑完才 reset dumpsys。
+        // 成功后才写入完成标志，后续开机自动跳过。
         if (playUpdateRuns) {
             new Thread(() -> {
-                // 更新流程可能长达 10min(等网络/充电) + 15s(签入) + 90s(Pass1) + Pass2，
-                // 使用 30 分钟 wakelock 覆盖全程。
+                // 更新流程包含无限期等待（双状态限位），wakelock 由工作类自身
+                // 定期续期，这里只保证线程启动期间不熄屏即可。
                 PowerManager pm = ctx.getSystemService(PowerManager.class);
                 PowerManager.WakeLock wl = pm != null
                         ? pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PI:playupdate")
