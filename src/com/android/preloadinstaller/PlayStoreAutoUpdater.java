@@ -29,8 +29,10 @@ public class PlayStoreAutoUpdater {
     private static final String TAG = "PreloadPlayUpdate";
 
     private static final String PROP_TRIGGER = "sys.playstore.update_request";
+    private static final String PROP_DONE = "sys.playstore.update_done";
 
     private static final long POLL_INTERVAL_MS = 5000L;
+    private static final long UPDATE_TIMEOUT_MS = 10 * 60 * 1000L;
 
     private final Context mCtx;
     private volatile boolean mSuccess;
@@ -52,13 +54,24 @@ public class PlayStoreAutoUpdater {
             waitForDualGate();
 
             // ---- 触发 C++ root 通道执行完整更新流程 ----
+            setProp(PROP_DONE, "0");   // 先清完成标志
             setProp(PROP_TRIGGER, "1");
             Log.i(TAG, "Triggered securityprop_monitor --force-update via " + PROP_TRIGGER);
 
-            // 触发后等待一点时间让 init exec 起来（不阻塞，交给 C++ 跑完整流程）。
-            // 由 C++ 完成后自行 reset，本类只负责本次触发。
-            mSuccess = true;
-            Log.i(TAG, "Play Store auto-update triggered. DONE (C++ executes).");
+            // C++ 完整流程（双闸门→模拟→签入→踹 Finsky→reset）完成后会置
+            // sys.playstore.update_done=1。轮询确认后才认为本次更新执行成功，
+            // 避免 C++ 未完成（如 Finsky 未初始化）就误标 done 导致后续开机跳过。
+            long deadline = System.currentTimeMillis() + UPDATE_TIMEOUT_MS;
+            while (System.currentTimeMillis() < deadline) {
+                if ("1".equals(getProp(PROP_DONE))) {
+                    mSuccess = true;
+                    Log.i(TAG, "Play Store auto-update completed (C++ acked).");
+                    return;
+                }
+                refreshWakeLock();
+                sleep(POLL_INTERVAL_MS);
+            }
+            Log.w(TAG, "Play Store auto-update timeout waiting for C++ ack.");
         } catch (Exception e) {
             Log.e(TAG, "Play Store auto-update failed", e);
         } finally {
@@ -141,6 +154,19 @@ public class PlayStoreAutoUpdater {
             set.invoke(null, key, value);
         } catch (Exception e) {
             Log.e(TAG, "setProp failed: " + key, e);
+        }
+    }
+
+    /** 读取系统属性（SystemProperties.get，system_current 可用）。 */
+    private String getProp(String key) {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            Method get = sp.getMethod("get", String.class);
+            Object v = get.invoke(null, key);
+            return v == null ? "" : (String) v;
+        } catch (Exception e) {
+            Log.e(TAG, "getProp failed: " + key, e);
+            return "";
         }
     }
 

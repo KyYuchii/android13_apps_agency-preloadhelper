@@ -175,9 +175,10 @@ public class BootReceiver extends BroadcastReceiver {
 
         final PendingResult pendingResult = goAsync();
 
-        // 关键线程数：安装(0或1) + 环境(0或1) + Play Store 自动更新(0或1)，不含 WiFi
+        // 关键线程数：安装(0或1) + 环境(0或1)，不含 WiFi；Play Store 自动更新
+        // 独立后台运行（不阻塞 BOOT_COMPLETED 广播完成，避免 ANR）。
         boolean playUpdateRuns = envDone && isFullBoot && !playUpdateDone;
-        int criticalCount = (installDone ? 0 : 1) + (envDone ? 0 : 1) + (playUpdateRuns ? 1 : 0);
+        int criticalCount = (installDone ? 0 : 1) + (envDone ? 0 : 1);
         final CountDownLatch doneLatch = new CountDownLatch(Math.max(criticalCount, 1));
 
         // WiFi 线程是否启动的同步 latch（协调线程需等 WiFi 完成后才停止 NetMon）
@@ -275,7 +276,6 @@ public class BootReceiver extends BroadcastReceiver {
                     Log.e(TAG, "[PlayUpdate] crash", e);
                 } finally {
                     releaseWakeLock(wl);
-                    doneLatch.countDown();
                 }
             }, "PI-PlayUpdate").start();
         }
