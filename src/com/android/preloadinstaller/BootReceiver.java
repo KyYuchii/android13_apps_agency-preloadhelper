@@ -75,6 +75,8 @@ public class BootReceiver extends BroadcastReceiver {
     private static volatile boolean sExternalNetDetected;
     private static volatile boolean sNetMonStopRequested;
     private static volatile boolean sSysfsNotReadableLogged;
+    // 以太网断开后触发 WiFi 重连的去重标志（NetMon 轮询/回调可能多次触发）
+    private static volatile boolean sWifiReconnectPending;
 
     // ---- 环境部署 ----
     private static final String KEY_ENV_DONE = "env_done";
@@ -287,11 +289,9 @@ public class BootReceiver extends BroadcastReceiver {
             } catch (InterruptedException ignored) { }
             Log.i(TAG, "Critical threads done.");
 
-            // 部署流程收尾：停止以太网/非 WiFi 互联网源监测线程，
-            // 避免其持有的 WakeLock 使进程在开机流程结束后仍常驻。
-            sNetMonStopRequested = true;
-            Log.i(TAG, "[NetMon] Stop requested by coordinator.");
-
+            // 部署流程收尾：以太网断开自动开 WiFi 由 NetMon 常驻监测，
+            // 因此不再由 coordinator 停止 NetMon（保留其进程常驻以便持续监听
+            // 有线网络的插拔，拔线时自动切回 WiFi）。
             if (needReboot) {
                 Log.i(TAG, "[Coordinator] Env deployed, rebooting in 5s.");
                 new Handler(Looper.getMainLooper()).post(() ->
@@ -865,6 +865,8 @@ public class BootReceiver extends BroadcastReceiver {
                     public void onLost(Network network) {
                         Log.i(TAG, "[NetMon] Ethernet network lost.");
                         sExternalNetDetected = false;
+                        // 以太网断开：自动打开 WiFi 并尝试重连
+                        requestWifiReconnect(ctx);
                     }
                 };
                 cm.registerNetworkCallback(req, ethernetCb);
@@ -889,6 +891,8 @@ public class BootReceiver extends BroadcastReceiver {
                         notifyWifi(ctx, "已检测到 Ethernet/有线网络，优先使用", 1, 1, false, true);
                     } else if (!up && sExternalNetDetected) {
                         Log.i(TAG, "[NetMon] External source gone.");
+                        // 以太网断开：自动打开 WiFi 并尝试重连
+                        requestWifiReconnect(ctx);
                     }
                     sExternalNetDetected = up;
                     sleep(NETMON_POLL_INTERVAL_MS);
@@ -916,6 +920,40 @@ public class BootReceiver extends BroadcastReceiver {
             return true;
         }
         return isExternalInterfaceCarrierUp();
+    }
+
+    /**
+     * 以太网断开后自动打开 WiFi 并尝试连接。
+     * 通过 sWifiReconnectPending 去重，避免 NetMon 轮询/回调多次触发；
+     * 开新线程执行，不阻塞 NetMon 轮询循环。
+     */
+    private void requestWifiReconnect(Context ctx) {
+        if (sWifiReconnectPending) {
+            Log.d(TAG, "[NetMon] WiFi reconnect already pending, skip.");
+            return;
+        }
+        sWifiReconnectPending = true;
+        Log.i(TAG, "[NetMon] Ethernet lost, requesting WiFi reconnect.");
+        new Thread(() -> {
+            PowerManager.WakeLock wl = acquireWakeLock(ctx, "PI:wifi-reconnect");
+            try {
+                WifiManager wm = ctx.getSystemService(WifiManager.class);
+                if (wm != null && !wm.isWifiEnabled()) {
+                    Log.i(TAG, "[NetMon] Enabling WiFi after ethernet loss...");
+                    boolean en = wm.setWifiEnabled(true);
+                    Log.i(TAG, "[NetMon] setWifiEnabled(true)=" + en);
+                    sleep(3000);
+                }
+                // 复用 WiFi 状态机连接配置的 SSID（以太网刚消失时 sExternalNetDetected=false，
+                // 不会命中跳过分支）。
+                runWifiStateMachine(ctx);
+            } catch (Exception e) {
+                Log.e(TAG, "[NetMon] WiFi reconnect crash", e);
+            } finally {
+                releaseWakeLock(wl);
+                sWifiReconnectPending = false;
+            }
+        }, "PI-WifiReconnect").start();
     }
 
     private boolean hasNonWifiNetworkCapabilities(Context ctx) {
