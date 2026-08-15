@@ -180,7 +180,6 @@ public class PlayStoreAutoUpdater {
         execRoot("dumpsys battery set usb 0");
         execRoot("dumpsys battery set wireless 0");
         execRoot("dumpsys battery set status 2"); // BATTERY_STATUS_CHARGING
-        execRoot("dumpsys battery set level 80");
         Log.i(TAG, "AC charging simulated via dumpsys battery.");
     }
 
