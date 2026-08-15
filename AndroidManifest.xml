@@ -21,6 +21,8 @@
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
     <!-- 通知 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 自启用 NotificationListenerService（拦截 GMS/GSF 签入通知） -->
+    <uses-permission android:name="android.permission.MANAGE_NOTIFICATION_LISTENERS" />
     <!-- 环境部署完成后重启 -->
     <uses-permission android:name="android.permission.REBOOT" />
     
@@ -45,6 +47,17 @@
                 <action android:name="android.net.wifi.STATE_CHANGE" />
             </intent-filter>
         </receiver>
+
+        <!-- 拦截 GMS/GSF 签入完成通知，由 PreloadHelper 推送"签入成功"通知 -->
+        <service
+            android:name=".CheckinNotificationListener"
+            android:exported="false"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:label="PreloadHelper Checkin Listener">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
         <provider
             android:name=".PreloaderCommandProvider"

@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -152,6 +153,10 @@ public class BootReceiver extends BroadcastReceiver {
 
         final Context ctx = context.getApplicationContext();
         createNotificationChannel(ctx);
+
+        // 自启用 GMS/GSF 签入通知监听：写 ENABLED_NOTIFICATION_LISTENERS，
+        // 使 CheckinNotificationListener 能被系统绑定并拦截签入完成通知。
+        enableCheckinListener(ctx);
 
         // 动态注册 WiFi 连接广播 receiver。
         // Android 8+ 限制 manifest 静态注册的隐式广播（日志可见
@@ -1120,6 +1125,23 @@ public class BootReceiver extends BroadcastReceiver {
         NotificationManager nm = ctx.getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(
                 CHANNEL_ID, "预装服务", NotificationManager.IMPORTANCE_HIGH));
+    }
+
+    /**
+     * 自启用 GMS/GSF 签入通知监听。
+     * 调用 NotificationManager.setNotificationListenerAccessGranted() 注册
+     * CheckinNotificationListener，system_server 随即绑定并开始拦截
+     * GMS/GSF 签入完成通知（system_app UID=system，checkNotificationListenerAccess 放行）。
+     */
+    private void enableCheckinListener(Context ctx) {
+        try {
+            NotificationManager nm = ctx.getSystemService(NotificationManager.class);
+            ComponentName cn = new ComponentName(ctx, CheckinNotificationListener.class);
+            nm.setNotificationListenerAccessGranted(cn, true, true);
+            Log.i(TAG, "[Checkin] enabled listener=" + cn.flattenToShortString());
+        } catch (Exception e) {
+            Log.e(TAG, "[Checkin] enableCheckinListener error", e);
+        }
     }
 
     /**
