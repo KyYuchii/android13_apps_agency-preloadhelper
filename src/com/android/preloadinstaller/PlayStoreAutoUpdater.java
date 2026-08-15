@@ -123,10 +123,11 @@ public class PlayStoreAutoUpdater {
         }
     }
 
-    /** 通过 root 通道执行 ping（走 securityprop_monitor，而非本地 exec）。 */
+    /**
+     * 可达性粗判定：system_app 无法本地真 ping（bounding set 限制），
+     * 这里复用网络判定；权威的真 ping（google.com）由 C++ 双闸门在签入前完成。
+     */
     private boolean pingGoogle() {
-        // 让 C++ 触发前先探测一次网络可达性；若不可达则返回 false。
-        // 这里用 ConnectivityManager 判断网络在，真正 ping 由 C++ 阶段负责。
         return hasActiveInternet();
     }
 
