@@ -929,7 +929,10 @@ public class BootReceiver extends BroadcastReceiver {
                 if (nc == null) continue;
                 boolean isWifi = nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
                 boolean isCellular = nc.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
-                if (!isWifi && !isCellular
+                boolean isVpn = nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+                // VPN 不算外部网络源：VPN(tun0) 依赖底层真实链路，纯 VPN 不表示已联网。
+                // 只有不含 WiFi/蜂窝/VPN 的真实物理链路（以太网/USB/蓝牙）且有 INTERNET 才算。
+                if (!isWifi && !isCellular && !isVpn
                         && nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) {
                     Log.i(TAG, "[NetMon] Non-WiFi/cellular network available: "
                             + nc.toString());
