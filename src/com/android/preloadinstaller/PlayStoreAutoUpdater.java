@@ -10,16 +10,15 @@ import android.util.Log;
 import java.lang.reflect.Method;
 
 /**
- * Play Store 系统应用自动更新（仅更新系统应用/组件，非第三方应用）。
+ * Google 服务自动签入（已精简）。
  *
- * 架构：Java 闸门 + C++ 执行。
- *   - 本类（system_app）只负责双状态限位等待 + 触发：
- *       1. 双状态限位：联网 + ping 通 google.com，两个都通过才继续，否则无限期等待
- *       2. 通过 setprop sys.playstore.update_request=1 触发 init .rc 的
- *          `exec u:r:su:s0 root root -- securityprop_monitor --force-update`
- *   - securityprop_monitor（root daemon）的 C++ forceUpdateNow() 以 root 执行：
- *       模拟 AC/不限流量/force-idle → setup 标志位 → GSF 签入 →
- *       踹 Finsky job scheduler 2 次（每次等流量空闲）→ reset dumpsys。
+ * 系统应用（vending/GMS/Chrome/WebView/Trichrome）已直接以最新版预置进系统镜像，
+ * 不再需要 Finsky job scheduler 触发系统应用更新。本类现只负责：
+ *   1. 双状态限位：联网 + 网络可用
+ *   2. 通过 setprop sys.playstore.update_request=1 触发 init .rc 的
+ *      `exec u:r:su:s0 root root -- securityprop_monitor --force-update`
+ *   3. securityprop_monitor（root daemon）只做 GSF 签入（SECRET_CODE://2432546），
+ *      完成后置 sys.playstore.update_done=1，本类轮询确认。
  *
  * App 进程（system_app）bounding set 为空，无法 exec 带文件 capability 的 seek，
  * 因此特权命令一律走 securityprop_monitor 的 root 通道，而非本地 exec。
@@ -47,33 +46,30 @@ public class PlayStoreAutoUpdater {
     }
 
     public void run() {
-        Log.i(TAG, "Play Store auto-update START");
+        Log.i(TAG, "Google check-in START");
         acquireWakeLock();
         try {
-            // ---- 双状态限位：联网 + ping 通 google.com，两个都通过才继续 ----
+            // ---- 双状态限位：联网后才签入 ----
             waitForDualGate();
 
-            // ---- 触发 C++ root 通道执行完整更新流程 ----
+            // ---- 触发 C++ root 通道执行 GSF 签入 ----
             setProp(PROP_DONE, "0");   // 先清完成标志
             setProp(PROP_TRIGGER, "1");
-            Log.i(TAG, "Triggered securityprop_monitor --force-update via " + PROP_TRIGGER);
+            Log.i(TAG, "Triggered securityprop_monitor check-in via " + PROP_TRIGGER);
 
-            // C++ 完整流程（双闸门→模拟→签入→踹 Finsky→reset）完成后会置
-            // sys.playstore.update_done=1。轮询确认后才认为本次更新执行成功，
-            // 避免 C++ 未完成（如 Finsky 未初始化）就误标 done 导致后续开机跳过。
             long deadline = System.currentTimeMillis() + UPDATE_TIMEOUT_MS;
             while (System.currentTimeMillis() < deadline) {
                 if ("1".equals(getProp(PROP_DONE))) {
                     mSuccess = true;
-                    Log.i(TAG, "Play Store auto-update completed (C++ acked).");
+                    Log.i(TAG, "Google check-in completed (C++ acked).");
                     return;
                 }
                 refreshWakeLock();
                 sleep(POLL_INTERVAL_MS);
             }
-            Log.w(TAG, "Play Store auto-update timeout waiting for C++ ack.");
+            Log.w(TAG, "Google check-in timeout waiting for C++ ack.");
         } catch (Exception e) {
-            Log.e(TAG, "Play Store auto-update failed", e);
+            Log.e(TAG, "Google check-in failed", e);
         } finally {
             releaseWakeLock();
         }

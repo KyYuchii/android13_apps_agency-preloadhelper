@@ -247,10 +247,10 @@ public class BootReceiver extends BroadcastReceiver {
             wifiLatch.countDown();
         }
 
-        // ---- Play Store 自动更新线程（仅完全启动后 + 环境已部署 + 尚未执行过） ----
-        // 独立于 WiFi 线程运行：双状态限位（联网+ping google）满足后
-        // 用 dumpsys 模拟 AC/不限流量/force-idle，踹 Finsky job scheduler
-        // 完成系统应用更新，等 Finsky 流量跑完才 reset dumpsys。
+        // ---- Google 服务自动签入线程（仅完全启动后 + 环境已部署 + 尚未执行过） ----
+        // 独立于 WiFi 线程运行：双状态限位（联网）满足后触发 GSF 签入，
+        // 完成 Finsky/GMS 初始化拿 Android ID。系统应用本身已预置最新版，
+        // 不再踹 Finsky job 更新系统应用。
         // 成功后才写入完成标志，后续开机自动跳过。
         if (playUpdateRuns) {
             new Thread(() -> {
